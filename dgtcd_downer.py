@@ -632,8 +632,8 @@ if __name__ == "__main__":
     try:
         if args.interactive:
             input_bbox, username, output_dir, download_delay, selected_collections, workers = interactive_mode()
-            download(input_bbox, username, selected_collections, output_dir=output_dir,
-                     delay=download_delay, workers=workers, force_requery=args.force_requery)
+            results = download(input_bbox, username, selected_collections, output_dir=output_dir,
+                               delay=download_delay, workers=workers, force_requery=args.force_requery)
         else:
             # Command-line mode
             if not all([args.bbox, args.username, args.collections]):
@@ -651,9 +651,11 @@ if __name__ == "__main__":
             print(f"Workers: {args.workers}")
             print(f"Collections: {args.collections}")
             print("\nInício do processo de download...\n")
-            download(input_bbox, args.username, args.collections, password=args.password,
-                     output_dir=args.output_dir, delay=args.delay, workers=args.workers,
-                     force_requery=args.force_requery)
+            results = download(input_bbox, args.username, args.collections, password=args.password,
+                               output_dir=args.output_dir, delay=args.delay, workers=args.workers,
+                               force_requery=args.force_requery)
+        if results["failed"]:
+            sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrompido.")
         sys.exit(130)
