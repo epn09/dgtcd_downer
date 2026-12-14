@@ -168,7 +168,7 @@ def authenticate(username, password):
         login_headers.update({'Content-Type': 'application/x-www-form-urlencoded', 'Origin': AUTH_SITE, 'Referer': response.url})
         response = session.post(login_url, data=login_data, headers=login_headers, allow_redirects=True, timeout=30)
         response.raise_for_status()
-        
+
         # 5: Check if login was successful by testing the STAC API
         if response.url.startswith(MAIN_SITE):
             print("Successfully redirected to main site. Verifying session...")
@@ -218,7 +218,7 @@ def divide_bbox(bbox, max_area_km2=200):
             small_min_lat = min_lat + j * delta_lat
             small_max_lat = min(small_min_lat + delta_lat, max_lat)
             small_bboxes.append([small_min_lon, small_min_lat, small_max_lon, small_max_lat])
-    
+
     return small_bboxes
 
 def split_bbox(bbox):
@@ -304,7 +304,7 @@ def collect_urls_per_collection(stac_response):
 
             if url:
                 urls_per_collection.setdefault(collection, []).append((url, item_id, get_file_extension(asset.get("type"))))
-    
+
     return urls_per_collection
 
 def download_filename(url, item_id, extension):
@@ -339,7 +339,7 @@ def download_file(url, item_id, extension, output_dir, delay=5.0, show_progress=
 
             total = int(response.headers.get('Content-Length', 0))
             downloaded = 0
-            chunk_size = 8192
+            chunk_size = 256 * 1024
             bar_length = 30
 
             os.makedirs(output_dir, exist_ok=True)
@@ -369,7 +369,7 @@ def download_file(url, item_id, extension, output_dir, delay=5.0, show_progress=
                 print(f"Download do {filename} realizado!")
 
             return "downloaded"
-        
+
         except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError, requests.exceptions.Timeout) as e:
             if show_progress:
                 sys.stdout.write("\n") # Clean up line from progress bar
