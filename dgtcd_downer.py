@@ -20,6 +20,8 @@ Python or Jupyter notebook:
 import math
 import requests
 import os
+import json
+import sqlite3
 import time
 import sys
 import argparse
@@ -237,7 +239,7 @@ def post_search(payload):
         return response.json()
     except requests.RequestException as e:
         print(f"Erro na query da API STAC para a bbox {payload.get('bbox')}: {e}")
-        return {"features": []}
+        return {"features": [], "_incomplete": True}
 
 def search_stac_api(bbox, collections, delay=0.2, splits_left=MAX_SEARCH_SPLITS):
     """
@@ -255,6 +257,9 @@ def search_stac_api(bbox, collections, delay=0.2, splits_left=MAX_SEARCH_SPLITS)
     time.sleep(delay)
     result = post_search({"bbox": bbox, "limit": 1000, "collections": collections})
 
+    if result.get("_incomplete"):
+        return result
+
     failed = "code" in result
     context = result.get("context", {})
     matched = context.get("matched", 0)
@@ -266,26 +271,28 @@ def search_stac_api(bbox, collections, delay=0.2, splits_left=MAX_SEARCH_SPLITS)
         parts = [(bbox, [collection], splits_left) for collection in collections]
     elif not failed:
         print(f"AVISO: {collections[0]}: só foram devolvidos {returned} de {matched} itens.")
-        return result
+        return {**result, "_incomplete": True}
     elif splits_left > 0:
         parts = [(part, collections, splits_left - 1) for part in split_bbox(bbox)]
     else:
         print(f"AVISO: {collections[0]}: o portal não conseguiu pesquisar a área {bbox}, por isso podem faltar ficheiros nessa zona.")
-        return {"features": []}
+        return {"features": [], "_incomplete": True}
 
     features = []
+    incomplete = False
     for part_bbox, part_collections, part_splits in parts:
-        features.extend(search_stac_api(part_bbox, part_collections, delay, part_splits).get("features", []))
-    return {"features": features}
+        part = search_stac_api(part_bbox, part_collections, delay, part_splits)
+        features.extend(part.get("features", []))
+        incomplete = incomplete or part.get("_incomplete", False)
+    return {"features": features, "_incomplete": incomplete}
 
 def add_version(item_id, item):
     """Add the item version to its name, as in MDS-50cm-163556-07-2025_v02. Azores items have no version."""
     version = item.get("properties", {}).get("version")
     return f"{item_id}_v{str(version).zfill(2)}" if version else item_id
 
-def collect_urls_per_collection(stac_response, seen_urls):
-    """Collect download URLs by collection. `seen_urls` is shared across searches, because
-    tiles on the edge of a search area are found twice and two workers must not write the same file."""
+def collect_urls_per_collection(stac_response):
+    """Collect download URLs by collection."""
     urls_per_collection = {}
 
     for item in stac_response.get("features", []):
@@ -295,18 +302,20 @@ def collect_urls_per_collection(stac_response, seen_urls):
         for asset in item.get("assets", {}).values():
             url = asset.get("href")
 
-            if url and url not in seen_urls:
+            if url:
                 urls_per_collection.setdefault(collection, []).append((url, item_id, get_file_extension(asset.get("type"))))
-                seen_urls.add(url)
     
     return urls_per_collection
+
+def download_filename(url, item_id, extension):
+    return f"{item_id or url.rsplit('/', 1)[-1]}{extension}"
 
 def download_file(url, item_id, extension, output_dir, delay=5.0, show_progress=True):
     """Download one file. Returns "downloaded", "skipped" or "failed"."""
     if stop_downloads.is_set():
         return "failed"
 
-    filename = f"{item_id}{extension}" if item_id else f"{url.split('/')[-1]}{extension}"
+    filename = download_filename(url, item_id, extension)
     file_path = os.path.join(output_dir, filename)
     # Only complete files get the final name, so a later run can trust "file exists"
     part_path = f"{file_path}.part"
@@ -380,21 +389,50 @@ def download_file(url, item_id, extension, output_dir, delay=5.0, show_progress=
             return "failed"
     return "failed"
 
-def iter_download_files(small_bboxes, collections, delay):
+def iter_download_files(small_bboxes, collections, delay, output_dir, cache, force_requery):
     """Search each bbox and yield unique files as soon as they are found."""
-    seen_urls = set()
+    scheduled_files = set()
     total_bboxes = len(small_bboxes)
 
     for i, small_bbox in enumerate(small_bboxes, 1):
         print(f"A processar bbox {i}/{total_bboxes}: {small_bbox}")
-        stac_response = search_stac_api(small_bbox, collections, delay)
-        urls_per_collection = collect_urls_per_collection(stac_response, seen_urls)
-        found = sum(len(urls) for urls in urls_per_collection.values())
-        print(f"Encontrados {found} items na bbox {i}")
+        cache_key = json.dumps([small_bbox, sorted(set(collections))])
+        if not force_requery:
+            cached = cache.execute(
+                "SELECT filenames FROM bbox_files WHERE query_key = ?", (cache_key,)
+            ).fetchone()
+            if cached is not None and all(
+                os.path.isfile(os.path.join(output_dir, collection, filename))
+                for collection, filename in json.loads(cached[0])
+            ):
+                print(f"A ignorar bbox {i}: todos os ficheiros em cache existem")
+                continue
 
+        stac_response = search_stac_api(small_bbox, collections, delay)
+        # Include tiles shared with earlier bboxes in each bbox's cache entry.
+        urls_per_collection = collect_urls_per_collection(stac_response)
+        if not stac_response.get("_incomplete"):
+            filenames = sorted({
+                (collection, download_filename(url, item_id, extension))
+                for collection, files in urls_per_collection.items()
+                for url, item_id, extension in files
+            })
+            with cache:
+                cache.execute(
+                    "INSERT OR REPLACE INTO bbox_files (query_key, filenames) VALUES (?, ?)",
+                    (cache_key, json.dumps(filenames)),
+                )
+
+        found = 0
         for collection, files in urls_per_collection.items():
             for url, item_id, extension in files:
+                destination = (collection, download_filename(url, item_id, extension))
+                if destination in scheduled_files:
+                    continue
+                scheduled_files.add(destination)
+                found += 1
                 yield collection, url, item_id, extension
+        print(f"Encontrados {found} items na bbox {i}")
 
 def download_files(files, output_dir, delay, workers, results):
     """
@@ -444,15 +482,27 @@ def download_files(files, output_dir, delay, workers, results):
             stop_downloads.set()
             raise
 
-def run_downloads(bbox, output_dir, delay, collections, workers):
+def run_downloads(bbox, output_dir, delay, collections, workers, force_requery=False):
     small_bboxes = divide_bbox(bbox)
     print(f"Bbox dividida em {len(small_bboxes)} pequenas bboxes")
 
     results = {"downloaded": 0, "skipped": 0, "failed": 0}
     stop_downloads.clear()
 
-    files = iter_download_files(small_bboxes, collections, delay)
-    download_files(files, output_dir, delay, workers, results)
+    os.makedirs("cache", exist_ok=True)
+    cache = sqlite3.connect(os.path.join("cache", "bboxes.sqlite3"))
+    try:
+        with cache:
+            cache.execute(
+                "CREATE TABLE IF NOT EXISTS bbox_files "
+                "(query_key TEXT PRIMARY KEY, filenames TEXT NOT NULL)"
+            )
+        files = iter_download_files(
+            small_bboxes, collections, delay, output_dir, cache, force_requery
+        )
+        download_files(files, output_dir, delay, workers, results)
+    finally:
+        cache.close()
 
     total_urls = sum(results.values())
     print(f"Total de URLs únicos processados: {total_urls}")
@@ -466,7 +516,8 @@ def parse_bbox(text):
         raise ValueError("Bounding box must have 4 values: min_lon min_lat max_lon max_lat")
     return bbox
 
-def download(bbox, username, collections, password=None, output_dir="./downloaded_files", delay=5.0, workers=1):
+def download(bbox, username, collections, password=None, output_dir="./downloaded_files", delay=5.0, workers=1,
+             force_requery=False):
     """
     Download the given collections in a bounding box. This is the entry point for
     Python scripts and Jupyter notebooks.
@@ -479,6 +530,7 @@ def download(bbox, username, collections, password=None, output_dir="./downloade
     output_dir: each collection goes to its own folder inside this one
     delay: seconds to wait between requests/downloads, for each worker
     workers: 1 or 2 simultaneous downloads. 2 roughly doubles the requests sent to the portal.
+    force_requery: query every bbox even if all its cached filenames exist.
 
     Returns {"downloaded": n, "skipped": n, "failed": n, "output_dir": path}.
     Raises ValueError for invalid arguments and AuthenticationError if the login fails.
@@ -507,7 +559,7 @@ def download(bbox, username, collections, password=None, output_dir="./downloade
         if not authenticate(username, password):
             raise AuthenticationError("Could not log in to the DGT CDD Portal")
 
-    results = run_downloads(bbox, output_dir, delay, collections, workers)
+    results = run_downloads(bbox, output_dir, delay, collections, workers, force_requery)
     return {**results, "output_dir": output_dir}
 
 def print_banner():
@@ -573,12 +625,15 @@ if __name__ == "__main__":
     parser.add_argument("--delay", type=float, default=5.0, help="Delay between requests/downloads in seconds, for each worker (default: 5.0)")
     parser.add_argument("-w", "--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=1, help="Simultaneous downloads (default: 1). 2 roughly doubles the requests sent to the portal")
 
+    parser.add_argument("--force-requery", action="store_true",
+                        help="Query every bbox even if all its cached files exist")
     args = parser.parse_args()
 
     try:
         if args.interactive:
             input_bbox, username, output_dir, download_delay, selected_collections, workers = interactive_mode()
-            download(input_bbox, username, selected_collections, output_dir=output_dir, delay=download_delay, workers=workers)
+            download(input_bbox, username, selected_collections, output_dir=output_dir,
+                     delay=download_delay, workers=workers, force_requery=args.force_requery)
         else:
             # Command-line mode
             if not all([args.bbox, args.username, args.collections]):
@@ -596,7 +651,9 @@ if __name__ == "__main__":
             print(f"Workers: {args.workers}")
             print(f"Collections: {args.collections}")
             print("\nInício do processo de download...\n")
-            download(input_bbox, args.username, args.collections, password=args.password, output_dir=args.output_dir, delay=args.delay, workers=args.workers)
+            download(input_bbox, args.username, args.collections, password=args.password,
+                     output_dir=args.output_dir, delay=args.delay, workers=args.workers,
+                     force_requery=args.force_requery)
     except KeyboardInterrupt:
         print("\nInterrompido.")
         sys.exit(130)
