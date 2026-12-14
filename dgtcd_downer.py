@@ -380,50 +380,82 @@ def download_file(url, item_id, extension, output_dir, delay=5.0, show_progress=
             return "failed"
     return "failed"
 
+def iter_download_files(small_bboxes, collections, delay):
+    """Search each bbox and yield unique files as soon as they are found."""
+    seen_urls = set()
+    total_bboxes = len(small_bboxes)
+
+    for i, small_bbox in enumerate(small_bboxes, 1):
+        print(f"A processar bbox {i}/{total_bboxes}: {small_bbox}")
+        stac_response = search_stac_api(small_bbox, collections, delay)
+        urls_per_collection = collect_urls_per_collection(stac_response, seen_urls)
+        found = sum(len(urls) for urls in urls_per_collection.values())
+        print(f"Encontrados {found} items na bbox {i}")
+
+        for collection, files in urls_per_collection.items():
+            for url, item_id, extension in files:
+                yield collection, url, item_id, extension
+
 def download_files(files, output_dir, delay, workers, results):
-    """Download a list of (url, item_id, extension) with `workers` threads, adding outcomes to `results`."""
+    """
+    Consume an iterable of (collection, url, item_id, extension), downloading
+    bounded batches while the iterable continues searching for more files.
+    """
     # Progress bars of two files at once would overwrite each other
     show_progress = workers == 1
+    processed = 0
+    announced_collections = set()
+
+    def finish_batch(futures, processed):
+        for future in as_completed(futures):
+            results[future.result()] += 1
+            processed += 1
+            if not show_progress:
+                print(f"[{processed} ficheiros processados]")
+        return processed
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        for start in range(0, len(files), DOWNLOAD_BATCH_SIZE):
-            refresh_session()
-            futures = [
-                executor.submit(download_file, url, item_id, extension, output_dir, delay, show_progress)
-                for url, item_id, extension in files[start:start + DOWNLOAD_BATCH_SIZE]
-            ]
-            try:
-                for future in as_completed(futures):
-                    results[future.result()] += 1
-                    if not show_progress:
-                        print(f"[{start + sum(f.done() for f in futures)}/{len(files)}]")
-            except BaseException:
-                # Leaving the executor waits for its threads, so tell them to stop first
-                stop_downloads.set()
-                raise
+        futures = []
+        try:
+            for collection, url, item_id, extension in files:
+                if not futures:
+                    refresh_session()
+
+                if collection not in announced_collections:
+                    print(f"\nDownloading da coleção: {collection}")
+                    announced_collections.add(collection)
+
+                collection_dir = os.path.join(output_dir, collection)
+                futures.append(
+                    executor.submit(
+                        download_file, url, item_id, extension,
+                        collection_dir, delay, show_progress,
+                    )
+                )
+
+                if len(futures) >= DOWNLOAD_BATCH_SIZE:
+                    processed = finish_batch(futures, processed)
+                    futures = []
+
+            if futures:
+                processed = finish_batch(futures, processed)
+        except BaseException:
+            # Leaving the executor waits for its threads, so tell them to stop first
+            stop_downloads.set()
+            raise
 
 def run_downloads(bbox, output_dir, delay, collections, workers):
     small_bboxes = divide_bbox(bbox)
     print(f"Bbox dividida em {len(small_bboxes)} pequenas bboxes")
 
-    all_urls_per_collection = {}
-    seen_urls = set()
-    for i, small_bbox in enumerate(small_bboxes, 1):
-        print(f"A processar bbox {i}/{len(small_bboxes)}: {small_bbox}")
-        stac_response = search_stac_api(small_bbox, collections, delay)
-        urls_per_collection = collect_urls_per_collection(stac_response, seen_urls)
-        
-        for collection, url_id_ext_pairs in urls_per_collection.items():
-            all_urls_per_collection.setdefault(collection, []).extend(url_id_ext_pairs)
-        print(f"Encontrados {sum(len(urls) for urls in urls_per_collection.values())} items na bbox {i}")
-
-    total_urls = sum(len(urls) for urls in all_urls_per_collection.values())
-    print(f"Total de URLs únicos para download: {total_urls}")
     results = {"downloaded": 0, "skipped": 0, "failed": 0}
     stop_downloads.clear()
-    for collection, url_id_ext_pairs in all_urls_per_collection.items():
-        print(f"\nDownloading da coleção: {collection}")
-        download_files(url_id_ext_pairs, os.path.join(output_dir, collection), delay, workers, results)
+
+    files = iter_download_files(small_bboxes, collections, delay)
+    download_files(files, output_dir, delay, workers, results)
+
+    total_urls = sum(results.values())
+    print(f"Total de URLs únicos processados: {total_urls}")
     print(f"\nResumo: Download de {results['downloaded']} ficheiros, ignorados {results['skipped']} ficheiros, falhados {results['failed']} ficheiros")
     return results
 
